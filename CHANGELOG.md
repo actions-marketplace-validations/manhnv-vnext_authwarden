@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.15.1
+
+### Fixed
+- AUTH-003 no longer counts an ownership check that comes after the handler can already send the object back. `if (req.query.format === 'pdf') return res.json({ pdf: order.pdfUrl })` above `if (order.userId !== req.user.id)` leaks the order to any caller; the inline lookup was not reported and the helper form was lowered to LOW. The finding now names the line that responds before the check. Responses that do not carry the object (`if (!order) return res.sendStatus(404)`) and responses gated on the object's own state (`if (post.isPublic) return res.json(post)`) still allow a later check. (Reported by Sunnatulla E. in a comment on the Medium write-up.)
+- AUTH-003 no longer reports a lookup that only appears inside a string, such as a code sample in rule metadata.
+
 ## 1.15.0
 
 ### Added

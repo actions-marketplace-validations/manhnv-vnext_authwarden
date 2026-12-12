@@ -620,3 +620,136 @@ test('round three: request-taking functions and brace-less callers are never low
   });
   assert.deepEqual(fbv, ['views.py:4:HIGH']);
 });
+
+// An owner check after the lookup only counts if the handler has not already sent the object back.
+// Reported by Sunnatulla E. on Medium: an early `return res.json({ pdf: order.pdfUrl })` above the check.
+
+test('an early response that carries the object comes before the owner check', async () => {
+  const inline = await auth003Severity({
+    'r.js': [
+      "router.get('/orders/:id', requireAuth, async (req, res) => {",
+      '  const order = await Order.findOne({ where: { id: req.params.id } });',
+      "  if (req.query.format === 'pdf') return res.json({ pdf: order.pdfUrl });",
+      '  if (order.userId !== req.user.id) return res.sendStatus(404);',
+      '  res.json(order);',
+      '});',
+      ''
+    ].join('\n')
+  });
+  assert.deepEqual(inline, ['r.js:2:HIGH']);
+
+  const helper = await auth003Severity({
+    'r.js': [
+      'async function loadOrder(id) {',
+      '  return Order.findOne({ where: { id } });',
+      '}',
+      "router.get('/orders/:id', requireAuth, async (req, res) => {",
+      '  const order = await loadOrder(req.params.id);',
+      "  if (req.query.format === 'pdf') return res.json({ pdf: order.pdfUrl });",
+      '  if (order.userId !== req.user.id) return res.sendStatus(404);',
+      '  res.json(order);',
+      '});',
+      ''
+    ].join('\n')
+  });
+  assert.deepEqual(helper, ['r.js:2:HIGH']);
+
+  // Spread over several lines, the response still names the object.
+  const multiline = await auth003Severity({
+    'r.js': [
+      "router.get('/orders/:id', requireAuth, async (req, res) => {",
+      '  const order = await Order.findByPk(req.params.id);',
+      '  if (req.query.preview) {',
+      '    return res.json({',
+      '      total: order.total,',
+      '    });',
+      '  }',
+      '  if (order.userId !== req.user.id) return res.sendStatus(404);',
+      '  res.json(order);',
+      '});',
+      ''
+    ].join('\n')
+  });
+  assert.deepEqual(multiline, ['r.js:2:HIGH']);
+
+  const fastapi = await auth003Severity({
+    'main.py': [
+      '@app.get("/orders/{id}")',
+      'def read_order(id: int, fmt: str = "", user=Depends(get_current_user)):',
+      '    order = db.query(Order).filter(Order.id == id).first()',
+      '    if fmt == "summary":',
+      '        return {"total": order.total}',
+      '    if order.owner_id != user.id:',
+      '        raise HTTPException(404)',
+      '    return order',
+      ''
+    ].join('\n')
+  });
+  assert.deepEqual(fastapi, ['main.py:3:HIGH']);
+});
+
+test('responses that do not carry the object, and checks before the response, still count', async () => {
+  const notFound = await auth003Severity({
+    'r.js': [
+      "router.get('/orders/:id', requireAuth, async (req, res) => {",
+      '  const order = await Order.findByPk(req.params.id);',
+      "  if (!order) return res.status(404).json({ error: 'not found' });",
+      '  if (order.userId !== req.user.id) return res.sendStatus(404);',
+      "  if (req.query.format === 'pdf') return res.json({ pdf: order.pdfUrl });",
+      '  res.json(order);',
+      '});',
+      ''
+    ].join('\n')
+  });
+  assert.deepEqual(notFound, []);
+
+  const helperChecked = await auth003Severity({
+    'r.js': [
+      'async function loadOrder(id) {',
+      '  return Order.findOne({ where: { id } });',
+      '}',
+      "router.get('/orders/:id', requireAuth, async (req, res) => {",
+      '  const order = await loadOrder(req.params.id);',
+      '  if (!order) return res.sendStatus(404);',
+      '  if (order.userId !== req.user.id) return res.sendStatus(404);',
+      "  if (req.query.format === 'pdf') return res.json({ pdf: order.pdfUrl });",
+      '  res.json(order);',
+      '});',
+      ''
+    ].join('\n')
+  });
+  assert.deepEqual(helperChecked, ['r.js:2:LOW']);
+});
+
+test('an early response gated on the object itself is public by design', async () => {
+  const pub = await auth003Severity({
+    'r.js': [
+      "router.get('/posts/:id', requireAuth, async (req, res) => {",
+      '  const post = await Post.findByPk(req.params.id);',
+      '  if (post.isPublic) return res.json(post);',
+      "  if (post.visibility === 'shared') {",
+      '    return res.json(post);',
+      '  }',
+      '  if (post.userId !== req.user.id) return res.sendStatus(404);',
+      '  res.json(post);',
+      '});',
+      ''
+    ].join('\n')
+  });
+  assert.deepEqual(pub, []);
+});
+
+test('a lookup written inside a string is not code', async () => {
+  const demo = await auth003Severity({
+    'catalog.js': [
+      'export const findings = [{',
+      '  codeSnippet: [',
+      "    { lineNumber: 42, content: '  const order = await Order.findById(req.params.id);', isTarget: true },",
+      "    { lineNumber: 43, content: '  return res.json(order);', isTarget: false }",
+      '  ]',
+      '}];',
+      ''
+    ].join('\n')
+  });
+  assert.deepEqual(demo, []);
+});

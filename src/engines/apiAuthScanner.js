@@ -1706,7 +1706,7 @@ export function scanApiAuth(file, ctx = {}) {
    * Lines read for ownership evidence: the usual window around the query, cut to the function
    * that runs it. A long handler does not widen the window, and a neighbour route is left out.
    */
-  const ownerScope = (i) => {
+  const ownerRange = (i) => {
     let from = Math.max(0, i - 10);
     let to = Math.min(codeLines.length, i + 15);
     const fn = enclosingFunctionLines(i);
@@ -1714,7 +1714,7 @@ export function scanApiAuth(file, ctx = {}) {
       from = Math.max(from, fn[0]);
       to = Math.min(to, fn[1] + 1);
     }
-    return codeLines.slice(from, to).join('\n');
+    return [from, to];
   };
   const OWNER_EVIDENCE = /user_id|userId|tenant_id|tenantId|owner_id|ownerId|org_id|accountId|req\.user|current_user|User\.FindFirst|ClaimsPrincipal|User\.Identity/i;
   // Text that mentions an owner word without checking ownership: the client-supplied key itself
@@ -1738,11 +1738,73 @@ export function scanApiAuth(file, ctx = {}) {
         else if (text[k] === ')' && --depth === 0) { end = k; break; }
       }
       if (end === -1) end = Math.min(text.length, m.index + 2000);
-      out = out.slice(0, m.index) + ' '.repeat(end - m.index) + out.slice(end);
+      out = out.slice(0, m.index) + out.slice(m.index, end).replace(/[^\n]/g, ' ') + out.slice(end);
     }
     return out;
   };
-  const hasOwnerEvidence = (text) => OWNER_EVIDENCE.test(NOT_OWNER_EVIDENCE.reduce((t, re) => t.replace(re, ' '), withoutRenderArgs(text)));
+  const withoutNonEvidence = (text) => NOT_OWNER_EVIDENCE.reduce((t, re) => t.replace(re, ' '), withoutRenderArgs(text));
+  const hasOwnerEvidence = (text) => OWNER_EVIDENCE.test(withoutNonEvidence(text));
+  // A response that may carry the object: what follows `return`, or the arguments of res.json(...).
+  const RESPONSE_TAIL = [
+    /\breturn\b(.*)$/,
+    /\b(?:res|reply|response|resp)\s*\.\s*(?:status\s*\([^)]*\)\s*\.\s*)?(?:json|jsonp|send|end|write)\s*\((.*)$/,
+    /\bctx\s*\.\s*body\s*=(.*)$/
+  ];
+  const parenDepth = (t) => (t.match(/\(/g) || []).length - (t.match(/\)/g) || []).length;
+  /**
+   * Ownership evidence for the object looked up on line i. Evidence before the lookup or inside its
+   * statement counts as before. Evidence after it counts only when the handler has not already
+   * sent the object back: `if (req.query.format === 'pdf') return res.json({ pdf: order.pdfUrl })`
+   * above `if (order.userId !== req.user.id)` leaks the order to anyone. Responses that do not
+   * name the object (`if (!order) return res.sendStatus(404)`) do not count, nor do responses
+   * gated on the object's own state (`if (post.isPublic) return res.json(post)`).
+   * Returns { ok, leak, check } with 1-based lines of the early response and the late check.
+   */
+  const ownerCheckAt = (i) => {
+    const [from, to] = ownerRange(i);
+    let end = i;
+    for (let depth = parenDepth(codeLines[i] || ''); depth > 0 && end + 1 < Math.min(to, i + 8); ) depth += parenDepth(codeLines[++end] || '');
+    if (hasOwnerEvidence(codeLines.slice(from, end + 1).join('\n'))) return { ok: true };
+    const after = withoutNonEvidence(codeLines.slice(end + 1, to).join('\n')).split('\n');
+    // Names and responses are read from the skeleton, so text inside strings is never one.
+    const skel = getSkeletonLines(file);
+    const lookupLine = skel[i] || '';
+    const v = (lookupLine.match(/\b(?:const|let|var|val)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=(?!=)/) ||
+      lookupLine.match(/^\s*(?:[\w<>\[\],.?]+\s+)?([A-Za-z_]\w*)\s*(?::[^=]+)?=(?!=)/) || [])[1];
+    const varRe = v && !/^(?:return|await|if|else)$/.test(v) ? new RegExp(`(?<![\\w$.])${v.replace(/\$/g, '\\$')}(?![\\w$])`) : null;
+    for (let k = 0; k < after.length; k++) {
+      if (OWNER_EVIDENCE.test(after[k])) return { ok: true };
+      if (!varRe) continue;
+      const raw = skel[end + 1 + k] || '';
+      for (const re of RESPONSE_TAIL) {
+        const m = raw.match(re);
+        if (!m) continue;
+        let tail = m[1];
+        for (let n = k + 1, depth = parenDepth(raw); depth > 0 && n < Math.min(after.length, k + 8); n++) {
+          const next = skel[end + 1 + n] || '';
+          tail += '\n' + next;
+          depth += parenDepth(next);
+        }
+        // Gated on the object's own state (if (post.isPublic) return res.json(post)): public by design.
+        let cond = raw.slice(0, m.index);
+        if (!/\bif\b/.test(cond)) {
+          for (let p = k - 1; p >= 0; p--) {
+            const prevLine = (skel[end + 1 + p] || '').trim();
+            if (!prevLine) continue;
+            if (/^(?:\}\s*)?(?:if|else\s+if|elif)\b.*(?:\{|:)\s*$/.test(prevLine)) cond = prevLine;
+            break;
+          }
+        }
+        if (/\b(?:if|elif)\b/.test(cond) && varRe.test(cond)) break;
+        if (varRe.test(tail)) {
+          const check = after.slice(k + 1).findIndex(l => OWNER_EVIDENCE.test(l));
+          return { ok: false, leak: end + 2 + k, check: check === -1 ? null : end + 3 + k + check };
+        }
+        break;
+      }
+    }
+    return { ok: false };
+  };
   const NOT_A_NAME = /^(?:if|for|while|switch|catch|function|return|await|new|else|async)$/;
   /** True when a decorator or attribute sits directly above the signature on line `sigLine`. */
   const isDecorated = (sigLine) => {
@@ -1869,7 +1931,7 @@ export function scanApiAuth(file, ctx = {}) {
       }
       // A call whose own function cannot be told (a brace-less arrow handler) is not checked: the
       // uncut window around it could borrow a neighbouring route's evidence.
-      if (ok && calls.length && calls.every(k => enclosingFunctionLines(k) && hasOwnerEvidence(ownerScope(k)))) result = calls.map(k => k + 1);
+      if (ok && calls.length && calls.every(k => enclosingFunctionLines(k) && ownerCheckAt(k).ok)) result = calls.map(k => k + 1);
     }
     callerMemo.set(fn[0], result);
     return result;
@@ -1919,12 +1981,15 @@ export function scanApiAuth(file, ctx = {}) {
       ? [line, ...codeLines.slice(i + 1, i + 4)].map(l => (l || '').trim()).join(' ')
       : line;
     if (/\.(?:findById(?:And(?:Update|Delete|Remove))?|findByPk)\s*\([^)]*?(?:id|req\.params|\$id)|\.(?:find(?:Unique|First|One|All)?(?:OrThrow)?|delete|update|destroy)\s*\(\s*\{\s*where\s*:\s*\{\s*(?:id\b|['"]id['"])|\.update\s*\([^;\n]*?,\s*\{\s*where\s*:\s*\{\s*(?:id\b|['"]id['"])|\.(?:deleteOne|updateOne|update|remove|findOneAndUpdate|findOneAndDelete|findOneAndRemove)\s*\(\s*\{\s*_id\s*:\s*(?:req|request|ctx)\b|\.FindAsync\s*\(\s*(?:id|orderId|userId|accountId|itemId)\b|\.FirstOrDefault(?:Async)?\s*\(\s*[a-zA-Z0-9_]+\s*=>\s*[a-zA-Z0-9_]+\.Id\s*==\s*id\b|filter_by\(id=|\.filter\([a-zA-Z_]+\.id\s*==\s*id|\.objects\.(?:get|filter)\(\s*(?:id|pk)\s*=\s*[a-zA-Z_]\w*\s*\)/i.test(probe)) {
-      const contextBlock = ownerScope(i);
       // Lookup keyed by the caller's own identity is not an object reference from the client
       const keyedByCaller = /\(\s*(?:req\.user|request\.user|loggedInUser|currentUser|authenticatedUser|authUser|session\.user)\b[\w.?]*\s*[,)]/.test(probe) ||
         /\.(?:findById|findByPk)\s*\(\s*user\??\.id\s*[,)]/.test(probe) ||
         /\b_?id\s*:\s*(?:req\.user|request\.user|loggedInUser|currentUser|authenticatedUser|authUser|session\??\.user|ctx\.user|ctx\.state\.user)\b/.test(probe);
-      const hasOwnerCheck = keyedByCaller || hasOwnerEvidence(contextBlock);
+      // The call must be code, not text in a string (rule metadata, a demo snippet).
+      const skelProbe = [i, i + 1, i + 2, i + 3].slice(0, probe === line ? 1 : 4).map(k => getSkeletonLines(file)[k] || '').join(' ');
+      const inCode = /\.(?:findById\w*|findByPk|find\w*|delete\w*|update\w*|destroy|remove|FindAsync|FirstOrDefault\w*|filter_by|filter|get)\s*\(/.test(skelProbe);
+      const ownerCheck = keyedByCaller || !inCode ? { ok: true } : ownerCheckAt(i);
+      const hasOwnerCheck = ownerCheck.ok;
 
       // passport.deserializeUser loads the session's own user: the id is not client input
       const sessionLoader = /\bdeserializeUser\s*\(/.test(codeLines.slice(Math.max(0, i - 3), i + 1).join('\n'));
@@ -1944,10 +2009,14 @@ export function scanApiAuth(file, ctx = {}) {
           snippet: rawLine.trim(),
           description: callers
             ? `Helper queries an object by identifier without an ownership filter. ${callers.length > 1 ? `Its callers in this file (lines ${callers.join(', ')}) check` : `Its caller in this file (line ${callers[0]}) checks`} ownership after the lookup; make sure every other caller does too.`
-            : 'Database query queries an object directly by identifier without validating ownership against the authenticated user/tenant session.',
+            : ownerCheck.check
+              ? `The handler sends the object back (line ${ownerCheck.leak}) before its ownership check (line ${ownerCheck.check}), so any caller can read it through that early response.`
+              : 'Database query queries an object directly by identifier without validating ownership against the authenticated user/tenant session.',
           remediation: callers
             ? 'Keep the owner check at every call site, or move it into the helper: findOne({ where: { id, userId } }).'
-            : 'Scope the query to the authenticated user: db.item.findFirst({ where: { id, userId: req.user.id } })'
+            : ownerCheck.check
+              ? 'Check ownership right after the lookup, before any response that uses the object, or scope the query: findOne({ where: { id, userId: req.user.id } }).'
+              : 'Scope the query to the authenticated user: db.item.findFirst({ where: { id, userId: req.user.id } })'
         });
       }
     }
